@@ -537,6 +537,63 @@ func TestWaitForFunctionHTTP_NotReady(t *testing.T) {
 	}
 }
 
+// TestWaitForFunctionHTTP_DeadlineKeeps503 ensures a probe cut off by the
+// wait's own deadline does not erase a 503 already seen. The function is up
+// and not ready; reporting that it did not answer is the bug.
+func TestWaitForFunctionHTTP_DeadlineKeeps503(t *testing.T) {
+	var calls atomic.Int32
+	function := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(function.Close)
+	_, port, err := net.SplitHostPort(function.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := &Job{Host: "127.0.0.1", Port: port}
+
+	err = waitForFunctionHTTP(t.Context(), job, 2*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "reported not ready (503)") {
+		t.Fatalf("expected a 503 followed by a deadline-cut probe to fail as not ready, got %v", err)
+	}
+	if calls.Load() < 2 {
+		t.Fatalf("the deadline-cut probe never started (%d requests)", calls.Load())
+	}
+}
+
+// TestWaitForFunctionHTTP_ClientTimeoutClears503 ensures a probe that
+// finishes on the client's own timeout, after a 503, means the function
+// did not answer. The wait's deadline is still open, so this is not a
+// probe our deadline cut short.
+func TestWaitForFunctionHTTP_ClientTimeoutClears503(t *testing.T) {
+	var calls atomic.Int32
+	function := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(function.Close)
+	_, port, err := net.SplitHostPort(function.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := &Job{Host: "127.0.0.1", Port: port}
+
+	err = waitForFunctionHTTP(t.Context(), job, 4*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "did not answer") {
+		t.Fatalf("expected the client's own timeout after a 503 to mean it did not answer, got %v", err)
+	}
+	if calls.Load() < 2 {
+		t.Fatalf("the timed-out probe never started (%d requests)", calls.Load())
+	}
+}
+
 // TestNewFunctionProbeClient ensures the function is probed without a proxy:
 // with a non-loopback --address, one set in the environment would otherwise
 // answer instead of the function.

@@ -178,7 +178,10 @@ func waitForFunctionHTTP(ctx context.Context, job *Job, timeout time.Duration) e
 	// The first attempt is made however little of the timeout is left, so a
 	// function that is up is never reported as not answering.
 	reqCtx := ctx
-	notReady := false // the last attempt got a 503
+	// notReady is what the last completed attempt learned. A probe cut short
+	// by our own deadline learned nothing: the function may already have
+	// answered 503, and forgetting that reports it as not answering.
+	notReady := false
 	for {
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, uri, nil)
 		if err != nil {
@@ -190,8 +193,13 @@ func waitForFunctionHTTP(ctx context.Context, job *Job, timeout time.Duration) e
 			if resp.StatusCode != http.StatusServiceUnavailable {
 				return nil
 			}
+			notReady = true
+		} else if deadlineCtx.Err() != context.DeadlineExceeded || !errors.Is(err, context.DeadlineExceeded) {
+			// Connection refused, or the probe client's own timeout, is a
+			// completed attempt. It replaces a 503 seen earlier: the message
+			// follows the last attempt that actually finished.
+			notReady = false
 		}
-		notReady = err == nil
 		reqCtx = deadlineCtx
 		select {
 		case err := <-job.Errors:
